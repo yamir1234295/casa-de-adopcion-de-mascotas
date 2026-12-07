@@ -1,0 +1,127 @@
+{% extends 'base.html' %}
+{% block titulo %}Validar pases | Huellitas{% endblock %}
+{% block contenido %}
+<section class="inner-hero"><div class="container"><span class="eyebrow dark-eyebrow">PERSONAL AUTORIZADO</span><h1>Validar <span>pases</span></h1><p>Escanea el QR del pase. La API consulta MongoDB y decide si se acepta.</p></div></section>
+<section class="container py-4 py-md-5">
+  <div class="validador">
+    <div class="lector-caja mb-3">
+      <div id="lector"></div>
+      <div class="lector-vacio" id="lectorVacio">La cámara está apagada. Pulsa «Activar cámara» o escribe el folio abajo.</div>
+    </div>
+    <div class="d-flex gap-2 flex-wrap mb-4">
+      <button class="btn btn-dark-green" type="button" id="btnCamara">Activar cámara</button>
+      <button class="btn btn-outline-secondary d-none" type="button" id="btnOtro">Escanear otro pase</button>
+    </div>
+
+    <div class="resultado" id="resultado" role="alert" aria-live="assertive"></div>
+
+    <form id="formManual" class="tablero-panel mt-4" autocomplete="off">
+      <h2>¿Sin cámara? Escribe el folio</h2>
+      <div class="d-flex gap-2 flex-wrap">
+        <input class="form-control flex-grow-1" id="codigoManual" placeholder="HUE-A7K3QZ" maxlength="200" required autocapitalize="characters" aria-label="Folio del pase">
+        <button class="btn btn-coral" type="submit">Validar</button>
+      </div>
+    </form>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script>
+(function () {
+  var panel = document.getElementById('resultado');
+  var vacio = document.getElementById('lectorVacio');
+  var btnCamara = document.getElementById('btnCamara');
+  var btnOtro = document.getElementById('btnOtro');
+  var lector = null, camaraActiva = false, ocupado = false;
+
+  function el(tag, texto, clase) {
+    var nodo = document.createElement(tag);
+    if (texto !== undefined) nodo.textContent = texto;
+    if (clase) nodo.className = clase;
+    return nodo;
+  }
+
+  /* Siempre con textContent: nombres y folios vienen de la base de datos y no deben interpretarse como HTML. */
+  function mostrar(color, titulo, motivo, datos) {
+    panel.replaceChildren();
+    panel.className = 'resultado visible res-' + color;
+    panel.appendChild(el('h2', titulo));
+    panel.appendChild(el('p', motivo, 'motivo'));
+    if (datos && datos.folio) {
+      var lista = el('dl');
+      [['Folio', datos.folio], ['Estado', datos.estado], ['Solicitante', datos.solicitante],
+       ['Mascotas', (datos.mascotas || []).join(', ')],
+       ['Validado', datos.utilizado_local]].forEach(function (par) {
+        if (!par[1]) return;
+        var fila = el('div'); fila.appendChild(el('dt', par[0])); fila.appendChild(el('dd', par[1])); lista.appendChild(fila);
+      });
+      panel.appendChild(lista);
+    }
+    btnOtro.classList.remove('d-none');
+    if (navigator.vibrate) navigator.vibrate(color === 'verde' ? 180 : [100, 70, 100]);
+  }
+
+  function validar(codigo) {
+    codigo = (codigo || '').trim();
+    if (!codigo) { mostrar('amarillo', 'REVISAR', 'No se recibió ningún código.'); ocupado = false; return Promise.resolve(); }
+    return fetch('/api/validar', {
+      method: 'POST', credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+      body: JSON.stringify({codigo: codigo})
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; });
+    }).then(function (d) {
+      if (d.resultado === 'ACEPTADO') mostrar('verde', 'ACEPTADO', d.motivo || 'Pase válido', d);
+      else if (d.resultado === 'RECHAZADO') mostrar('rojo', 'RECHAZADO', d.motivo || 'Pase no válido', d);
+      else mostrar('amarillo', 'REVISAR', d.motivo || d.error || 'No se pudo validar. Intenta de nuevo.');
+    }).catch(function () {
+      mostrar('amarillo', 'REVISAR', 'Sin conexión con el servidor. Conéctate e intenta de nuevo.');
+    });
+  }
+
+  function alEscanear(texto) {
+    if (ocupado) return;              /* evita enviar el mismo QR varias veces mientras la cámara sigue leyendo */
+    ocupado = true;
+    try { lector.pause(true); } catch (e) {}
+    validar(texto);
+  }
+
+  function activarCamara() {
+    if (!window.Html5Qrcode) { mostrar('amarillo', 'REVISAR', 'No se pudo cargar el lector de cámara. Usa el folio manual.'); return; }
+    lector = lector || new Html5Qrcode('lector');
+    lector.start({facingMode: 'environment'}, {fps: 10, qrbox: {width: 240, height: 240}}, alEscanear, function () {})
+      .then(function () {
+        camaraActiva = true; vacio.style.display = 'none'; btnCamara.textContent = 'Apagar cámara';
+      })
+      .catch(function () {
+        mostrar('amarillo', 'CÁMARA NO DISPONIBLE', 'Permite el acceso a la cámara en el navegador o escribe el folio manualmente.');
+      });
+  }
+
+  function apagarCamara() {
+    if (!lector) return;
+    lector.stop().catch(function () {}).then(function () {
+      camaraActiva = false; vacio.style.display = ''; btnCamara.textContent = 'Activar cámara';
+    });
+  }
+
+  btnCamara.addEventListener('click', function () { camaraActiva ? apagarCamara() : activarCamara(); });
+
+  /* "Escanear otro pase" no recarga la página: limpia el resultado y reanuda la cámara. */
+  btnOtro.addEventListener('click', function () {
+    panel.className = 'resultado'; panel.replaceChildren(); btnOtro.classList.add('d-none');
+    ocupado = false;
+    try { if (camaraActiva) lector.resume(); } catch (e) {}
+  });
+
+  document.getElementById('formManual').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var campo = document.getElementById('codigoManual');
+    ocupado = true;
+    validar(campo.value).then(function () { campo.value = ''; });
+  });
+})();
+</script>
+{% endblock %}

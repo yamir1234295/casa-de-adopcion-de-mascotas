@@ -1,7 +1,8 @@
 from flask import (Flask, render_template, request, redirect,
-                   url_for, abort, jsonify, flash, session, send_file, Response)
+                   url_for, abort, jsonify, flash, session, send_file, Response,
+                   make_response, send_from_directory)
 from pymongo import MongoClient
-from pymongo.errors import PyMongoError
+from pymongo.errors import PyMongoError, DuplicateKeyError
 from bson import ObjectId
 import gridfs
 from datetime import datetime
@@ -15,12 +16,14 @@ from pymongo import ReturnDocument
 import uuid
 import io
 import base64
+import secrets
 import qrcode
 from PIL import Image, ImageOps
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "huellitas-clave-local-cambiar")
 app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"   # protege /api/validar contra envíos desde otros sitios
 EXTENSIONES_IMAGEN = {"png", "jpg", "jpeg", "gif", "webp"}
 
 mongo_uri = os.environ.get("MONGO_URI")
@@ -36,6 +39,7 @@ alumnos = base_datos["perros"]
 usuarios = base_datos["usuarios"]
 reservas = base_datos["reservas"]
 solicitudes = base_datos["solicitudes"]
+pases = base_datos["pases"]          # SmartPass 360: un pase digital con QR por cada solicitud enviada
 fotos = gridfs.GridFS(base_datos, collection="fotos")
 
 TIPOS_IMAGEN = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
@@ -143,6 +147,13 @@ def administrador_requerido(vista):
 
 
 DURACION_RESERVA_MINUTOS = 5
+
+
+def direccion_publica():
+    """Dirección que va dentro de los QR. Orden: APP_BASE_URL (si la defines) -> RENDER_EXTERNAL_URL
+    (la pone Render sola) -> la dirección con la que se abrió la página."""
+    base = os.environ.get("APP_BASE_URL") or os.environ.get("RENDER_EXTERNAL_URL") or request.url_root
+    return base.strip().rstrip("/")
 
 
 def ahora_utc():
@@ -372,7 +383,7 @@ def ficha_qr(id):
 def imagen_qr(id):
     """Devuelve la imagen PNG del QR para mostrarla directamente en cada tarjeta."""
     alumno = buscar_alumno(id)
-    dominio = os.environ.get("APP_BASE_URL", request.url_root).rstrip("/")
+    dominio = direccion_publica()
     direccion = dominio + url_for("ficha_qr", id=str(alumno["_id"]))
 
     imagen = qrcode.make(direccion)
@@ -385,7 +396,7 @@ def imagen_qr(id):
 @app.route("/qr/<id>")
 def mostrar_qr(id):
     alumno = buscar_alumno(id)
-    dominio = os.environ.get("APP_BASE_URL", request.url_root).rstrip("/")
+    dominio = direccion_publica()
     direccion = dominio + url_for("ficha_qr", id=str(alumno["_id"]))
 
     imagen = qrcode.make(direccion)
@@ -648,9 +659,13 @@ def agregar_solicitud():
                           "cerrada_en": ahora}}
             )
 
+    # SmartPass: la confirmación genera el pase digital (folio + token) con estado ACTIVO.
+    pase = crear_pase(resultado.inserted_id, nombre, mascotas_elegidas)
+
     session["carrito_confirmado_ids"] = [str(x) for x in ids_confirmados]
-    flash("Solicitud enviada. Las mascotas seleccionadas salieron de tu lista y quedaron en revisión.", "success")
-    return redirect(url_for("ver_solicitud", id=str(resultado.inserted_id)))
+    session["ultimo_pase"] = pase["token_qr"]       # solo quien envió la solicitud ve el enlace a su pase
+    flash("Solicitud enviada. Este es tu pase digital: preséntalo con su código QR.", "success")
+    return redirect(url_for("ver_pase", token=pase["token_qr"]))
 
 
 def ids_de_mascotas(solicitud):
@@ -684,7 +699,10 @@ def buscar_solicitud(id):
 @app.route("/solicitudes/<id>")
 def ver_solicitud(id):
     solicitud = buscar_solicitud(id)
-    return render_template("ver_solicitud.html", solicitud=solicitud)
+    pase = pases.find_one({"solicitud_id": solicitud["_id"]})
+    # El enlace al pase solo lo ve el administrador o quien acaba de enviar la solicitud.
+    pase_visible = pase if pase and (usuario_es_administrador() or session.get("ultimo_pase") == pase["token_qr"]) else None
+    return render_template("ver_solicitud.html", solicitud=solicitud, pase=pase_visible)
 
 
 @app.route("/solicitudes/<id>/editar", methods=["GET", "POST"])
@@ -704,6 +722,8 @@ def editar_solicitud(id):
             "nombre_solicitante": nombre, "contacto": contacto,
             "mensaje": mensaje, "estado": estado
         }})
+        if estado == "Rechazada":
+            cancelar_pases(solicitud["_id"])        # un pase de solicitud rechazada ya no debe aceptarse
 
         # Mantener sincronizado el estado de las mascotas ligadas a la solicitud.
         ids_mascotas = [
@@ -733,10 +753,278 @@ def editar_solicitud(id):
 def eliminar_solicitud(id):
     solicitud = buscar_solicitud(id)
     solicitudes.delete_one({"_id": solicitud["_id"]})
+    cancelar_pases(solicitud["_id"])                # el pase se conserva en el historial, pero queda CANCELADO
     if solicitud.get("estado") != "Aprobada":
         liberar_mascotas(solicitud)   # si se borra una solicitud abierta, la mascota no debe quedar oculta para siempre
     flash("Solicitud eliminada.", "success")
     return redirect(url_for("solicitudes_lista"))
+
+# =====================================================================
+# SmartPass 360: pase digital con QR, validación, tablero y PWA
+# El QR solo lleva un enlace con un token aleatorio; quien decide si el
+# pase vale es esta API, consultando MongoDB (colección "pases").
+# Estados: ACTIVO -> UTILIZADO | VENCIDO | CANCELADO (nunca dos a la vez).
+# =====================================================================
+VIGENCIA_PASE_HORAS = 48                    # tiempo para presentarse a recoger/visitar tras enviar la solicitud
+ESTADOS_PASE = ("ACTIVO", "UTILIZADO", "VENCIDO", "CANCELADO")
+ALFABETO_FOLIO = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"     # sin 0/O/1/I para que el folio se lea sin confundirse
+ZONA_LOCAL = timezone(timedelta(hours=-5))              # Cancún no cambia de horario
+_indices_pases_listos = False
+
+
+def como_utc(fecha):
+    if fecha is not None and fecha.tzinfo is None:
+        return fecha.replace(tzinfo=timezone.utc)
+    return fecha
+
+
+def fecha_local(fecha, con_segundos=False):
+    fecha = como_utc(fecha)
+    if not fecha:
+        return "—"
+    return fecha.astimezone(ZONA_LOCAL).strftime("%d/%m/%Y %H:%M:%S" if con_segundos else "%d/%m/%Y %H:%M")
+
+
+app.add_template_filter(fecha_local, "fecha_local")
+
+
+def iso(fecha):
+    fecha = como_utc(fecha)
+    return fecha.isoformat() if fecha else None
+
+
+def asegurar_indices_pases():
+    """Folio y token únicos. Se crean la primera vez que hace falta (así la app arranca aunque Atlas tarde)."""
+    global _indices_pases_listos
+    if _indices_pases_listos:
+        return
+    pases.create_index("token_qr", unique=True)
+    pases.create_index("folio_publico", unique=True)
+    pases.create_index([("estado", 1), ("vence_en", 1)])
+    _indices_pases_listos = True
+
+
+def crear_pase(solicitud_id, solicitante, mascotas):
+    """Guarda el pase con estado ACTIVO. El servidor decide fechas, folio y token (no el navegador)."""
+    try:
+        asegurar_indices_pases()
+    except PyMongoError as error:
+        app.logger.warning("No se pudieron crear los índices de pases: %s", error)
+    ahora = ahora_utc()
+    for _ in range(5):                      # reintenta en el improbable caso de folio repetido
+        pase = {
+            "folio_publico": "HUE-" + "".join(secrets.choice(ALFABETO_FOLIO) for _ in range(6)),
+            "token_qr": secrets.token_urlsafe(24),
+            "estado": "ACTIVO",
+            "creado_en": ahora,
+            "vence_en": ahora + timedelta(hours=VIGENCIA_PASE_HORAS),
+            "utilizado_en": None,
+            "validado_por": None,
+            "solicitud_id": solicitud_id,
+            "detalle": {
+                "solicitante": solicitante,
+                "mascotas": [{"id": m["id"], "nombre": m["nombre"], "categoria": m["categoria"]} for m in mascotas],
+            },
+        }
+        try:
+            pases.insert_one(pase)
+            return pase
+        except DuplicateKeyError:
+            continue
+    raise RuntimeError("No se pudo generar un folio único para el pase.")
+
+
+def url_del_pase(token):
+    dominio = direccion_publica()
+    return dominio + url_for("ver_pase", token=token)
+
+
+def qr_en_base64(texto):
+    memoria = io.BytesIO()
+    qrcode.make(texto).save(memoria, format="PNG")
+    return base64.b64encode(memoria.getvalue()).decode("ascii")
+
+
+def marcar_vencido(filtro):
+    """ACTIVO con fecha pasada -> VENCIDO. Solo toca pases que sigan ACTIVO."""
+    ahora = ahora_utc()
+    return pases.update_many(dict(filtro, estado="ACTIVO", vence_en={"$lte": ahora}),
+                             {"$set": {"estado": "VENCIDO", "vencido_en": ahora}})
+
+
+def cancelar_pases(solicitud_id):
+    """Si la solicitud se rechaza o elimina, su pase deja de servir. Solo cancela pases ACTIVO."""
+    pases.update_many({"solicitud_id": solicitud_id, "estado": "ACTIVO"},
+                      {"$set": {"estado": "CANCELADO", "cancelado_en": ahora_utc()}})
+
+
+def nombre_corto(pase):
+    nombre = ((pase.get("detalle") or {}).get("solicitante") or "").strip()
+    return nombre.split()[0] if nombre else "Visitante"
+
+
+def datos_de_respuesta(pase):
+    """Solo lo necesario: nada de contacto ni mensaje del solicitante."""
+    detalle = pase.get("detalle") or {}
+    return {
+        "folio": pase.get("folio_publico"),
+        "estado": pase.get("estado"),
+        "solicitante": nombre_corto(pase),
+        "mascotas": [m.get("nombre", "") for m in detalle.get("mascotas", [])],
+        "utilizado_en": iso(pase.get("utilizado_en")),
+        "utilizado_local": fecha_local(pase.get("utilizado_en")) if pase.get("utilizado_en") else None,
+        "vence_local": fecha_local(pase.get("vence_en")),
+    }
+
+
+def sin_cache(respuesta):
+    respuesta.headers["Cache-Control"] = "no-store"
+    return respuesta
+
+
+@app.route("/pase/<token>")
+def ver_pase(token):
+    """Pase digital. Abrirlo solo consulta el estado actual: NUNCA lo marca como utilizado."""
+    marcar_vencido({"token_qr": token})
+    pase = pases.find_one({"token_qr": token})
+    if pase is None:
+        abort(404, description="PASE NO ENCONTRADO. Revisa el enlace o consulta con tu folio.")
+    direccion = url_del_pase(token)
+    return sin_cache(make_response(render_template(
+        "pase.html", pase=pase, qr=qr_en_base64(direccion), direccion=direccion,
+        nombre_corto=nombre_corto(pase), vence_iso=iso(pase.get("vence_en")),
+        es_admin=usuario_es_administrador())))
+
+
+@app.route("/api/pase/<token>")
+def api_estado_pase(token):
+    """Estado en vivo para que el pase del cliente cambie solo cuando lo escanean."""
+    marcar_vencido({"token_qr": token})
+    pase = pases.find_one({"token_qr": token}, {"estado": 1, "utilizado_en": 1, "vence_en": 1})
+    if pase is None:
+        return sin_cache(make_response(jsonify({"estado": "NO ENCONTRADO"}), 404))
+    return sin_cache(make_response(jsonify({
+        "estado": pase["estado"], "vence_en": iso(pase.get("vence_en")),
+        "utilizado_local": fecha_local(pase.get("utilizado_en")) if pase.get("utilizado_en") else None})))
+
+
+@app.route("/consultar-pase", methods=["GET", "POST"])
+def consultar_pase():
+    """Recupera un pase con su folio, por si el cliente perdió el enlace."""
+    if request.method == "POST":
+        folio = request.form.get("folio", "").strip().upper()
+        pase = pases.find_one({"folio_publico": folio}, {"token_qr": 1}) if folio else None
+        if pase:
+            return redirect(url_for("ver_pase", token=pase["token_qr"]))
+        flash("No encontramos un pase con ese folio. Revisa que esté escrito igual (ej. HUE-A7K3QZ).", "error")
+    return render_template("consultar_pase.html")
+
+
+def normalizar_codigo(texto):
+    """El escáner puede entregar el enlace completo del QR, el token solo o un folio escrito a mano."""
+    texto = (texto or "").strip() if isinstance(texto, str) else ""
+    if "/pase/" in texto:
+        texto = texto.split("/pase/", 1)[1]
+    return texto.split("?", 1)[0].split("#", 1)[0].strip("/ ")[:200]
+
+
+@app.route("/validar")
+@administrador_requerido
+def pantalla_validar():
+    return render_template("validar.html")
+
+
+@app.route("/api/validar", methods=["POST"])
+def api_validar():
+    """Acepta un pase una sola vez. La actualización es atómica: si dos personas escanean al mismo
+    tiempo, solo una encuentra el pase todavía ACTIVO y logra pasarlo a UTILIZADO."""
+    if not usuario_es_administrador():
+        return jsonify({"resultado": "ERROR", "motivo": "Inicia sesión como administrador para validar pases."}), 403
+    datos = request.get_json(silent=True)
+    codigo = normalizar_codigo(datos.get("codigo") if isinstance(datos, dict) else "")
+    if not codigo:
+        return jsonify({"resultado": "ERROR", "motivo": "DATOS INCOMPLETOS: no se recibió ningún código."}), 400
+
+    pase = pases.find_one({"token_qr": codigo}) or pases.find_one({"folio_publico": codigo.upper()})
+    if pase is None:
+        return jsonify({"resultado": "RECHAZADO", "motivo": "PASE NO ENCONTRADO", "estado": None}), 404
+
+    ahora = ahora_utc()
+    aceptado = pases.find_one_and_update(
+        {"_id": pase["_id"], "estado": "ACTIVO", "vence_en": {"$gt": ahora}},
+        {"$set": {"estado": "UTILIZADO", "utilizado_en": ahora,
+                  "validado_por": session.get("usuario_email", "administrador")}},
+        return_document=ReturnDocument.AFTER)
+    if aceptado:
+        return jsonify({"resultado": "ACEPTADO", "motivo": "PASE VÁLIDO", **datos_de_respuesta(aceptado)})
+
+    # No se pudo usar: se relee el estado actual para explicar el motivo exacto.
+    marcar_vencido({"_id": pase["_id"]})
+    actual = pases.find_one({"_id": pase["_id"]}) or pase
+    motivos = {"UTILIZADO": "YA FUE UTILIZADO", "VENCIDO": "PASE VENCIDO", "CANCELADO": "PASE CANCELADO"}
+    return jsonify({"resultado": "RECHAZADO", "motivo": motivos.get(actual["estado"], "PASE NO VÁLIDO"),
+                    **datos_de_respuesta(actual)}), 409
+
+
+@app.route("/tablero")
+@administrador_requerido
+def tablero():
+    return render_template("tablero.html")
+
+
+@app.route("/api/estadisticas")
+def api_estadisticas():
+    """Todos los números salen de MongoDB en cada consulta; el navegador no cuenta nada por su cuenta."""
+    if not usuario_es_administrador():
+        return jsonify({"error": "Solo el administrador puede ver el tablero."}), 403
+    marcar_vencido({})
+    conteo = {estado: pases.count_documents({"estado": estado}) for estado in ESTADOS_PASE}
+    especies = {}
+    for pase in pases.find({}, {"detalle.mascotas.categoria": 1}):
+        for mascota in (pase.get("detalle") or {}).get("mascotas", []):
+            especie = (mascota.get("categoria") or "Sin especie").strip().title()
+            especies[especie] = especies.get(especie, 0) + 1
+    mas_solicitado = max(especies.items(), key=lambda par: par[1]) if especies else None
+
+    def fila(pase):
+        return {"folio": pase.get("folio_publico"), "estado": pase.get("estado"),
+                "solicitante": nombre_corto(pase),
+                "mascotas": ", ".join(m.get("nombre", "") for m in (pase.get("detalle") or {}).get("mascotas", [])),
+                "creado": fecha_local(pase.get("creado_en")),
+                "utilizado": fecha_local(pase.get("utilizado_en")) if pase.get("utilizado_en") else None,
+                "validado_por": pase.get("validado_por")}
+
+    return sin_cache(make_response(jsonify({
+        "total": pases.count_documents({}),
+        "activas": conteo["ACTIVO"], "utilizadas": conteo["UTILIZADO"],
+        "vencidas": conteo["VENCIDO"], "canceladas": conteo["CANCELADO"],
+        "mas_solicitado": {"nombre": mas_solicitado[0], "total": mas_solicitado[1]} if mas_solicitado else None,
+        "ultimas_validaciones": [fila(p) for p in pases.find({"estado": "UTILIZADO"}).sort("utilizado_en", -1).limit(8)],
+        "recientes": [fila(p) for p in pases.find({}).sort("creado_en", -1).limit(10)],
+        "actualizado": fecha_local(ahora_utc(), con_segundos=True),
+    })))
+
+
+# ---- PWA: manifiesto, service worker (debe servirse desde la raíz para controlar todo el sitio) y página sin conexión
+@app.route("/manifest.webmanifest")
+def manifiesto():
+    respuesta = send_from_directory(app.static_folder, "manifest.webmanifest", mimetype="application/manifest+json")
+    respuesta.headers["Cache-Control"] = "no-cache"
+    return respuesta
+
+
+@app.route("/sw.js")
+def service_worker():
+    respuesta = send_from_directory(app.static_folder, "sw.js", mimetype="application/javascript")
+    respuesta.headers["Cache-Control"] = "no-cache"
+    respuesta.headers["Service-Worker-Allowed"] = "/"
+    return respuesta
+
+
+@app.route("/offline")
+def sin_conexion():
+    return render_template("offline.html")
+
 
 @app.route("/api/mascotas/<id>", methods=["GET", "PUT", "DELETE"])
 def api_mascota(id):

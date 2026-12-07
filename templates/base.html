@@ -7,6 +7,13 @@
   <title>{% block titulo %}Huellitas | Casa de adopción{% endblock %}</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='bootstrap/css/bootstrap.min.css') }}">
   <link rel="stylesheet" href="{{ url_for('static', filename='estilos.css') }}?v=12">
+  <link rel="stylesheet" href="{{ url_for('static', filename='smartpass.css') }}?v=1">
+  <!-- PWA: identidad de la app instalable -->
+  <link rel="manifest" href="{{ url_for('manifiesto') }}">
+  <link rel="icon" type="image/png" href="{{ url_for('static', filename='icons/icon-192.png') }}">
+  <link rel="apple-touch-icon" href="{{ url_for('static', filename='icons/apple-touch-icon.png') }}">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
 </head>
 <body>
 <nav class="navbar navbar-expand-lg navbar-huellitas sticky-top">
@@ -25,7 +32,11 @@
         {% if session.get('usuario_rol') == 'admin' %}
         <li class="nav-item"><a class="nav-link" href="{{ url_for('inicio') }}#registro">Administrar</a></li>
         <li class="nav-item"><a class="nav-link" href="{{ url_for('solicitudes_lista') }}">Solicitudes</a></li>
+        <li class="nav-item"><a class="nav-link" href="{{ url_for('pantalla_validar') }}">Validar pases</a></li>
+        <li class="nav-item"><a class="nav-link" href="{{ url_for('tablero') }}">Tablero</a></li>
         {% endif %}
+        <li class="nav-item"><a class="nav-link" href="{{ url_for('consultar_pase') }}">Consultar pase</a></li>
+        <li class="nav-item d-none" id="itemInstalar"><button class="btn btn-outline-success btn-sm" type="button" id="btnInstalar">Instalar app</button></li>
         <li class="nav-item"><a class="nav-link cart-link" href="{{ url_for('carrito') }}"><span class="cart-heart">♡</span> Mi lista <span class="cart-count" id="cartCount">0</span></a></li>
         {% if session.get('usuario_id') %}
         <li class="nav-item"><span class="nav-link user-greeting">Hola, {{ session.get('usuario_nombre', 'Usuario') }}</span></li>
@@ -194,6 +205,30 @@
   document.addEventListener('visibilitychange', function () { if (!document.hidden) consultarReservas(); });
   // El servidor revalida y libera vencimientos aunque el usuario esté en otra página.
   window.setInterval(consultarReservas, 15000);
+})();
+</script>
+<script>
+/* PWA: registra el service worker y muestra "Instalar app" cuando el navegador permite instalar. */
+(function () {
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', function () {
+      navigator.serviceWorker.register('/sw.js', {scope: '/'}).catch(function () {});
+    });
+  }
+  var evento = null;
+  var item = document.getElementById('itemInstalar');
+  var boton = document.getElementById('btnInstalar');
+  window.addEventListener('beforeinstallprompt', function (e) {
+    e.preventDefault();
+    evento = e;
+    if (item) item.classList.remove('d-none');
+  });
+  if (boton) boton.addEventListener('click', function () {
+    if (!evento) return;
+    evento.prompt();
+    evento.userChoice.finally(function () { evento = null; if (item) item.classList.add('d-none'); });
+  });
+  window.addEventListener('appinstalled', function () { if (item) item.classList.add('d-none'); });
 })();
 </script>
 {% block scripts %}{% endblock %}

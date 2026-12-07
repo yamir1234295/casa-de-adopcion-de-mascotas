@@ -1,5 +1,6 @@
 .venv/
 venv/
+PRUEBAS.md
 __pycache__/
 *.pyc
 .env

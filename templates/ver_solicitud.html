@@ -6,6 +6,7 @@
   <div class="request-detail mt-3">
     <div class="d-flex justify-content-between gap-3 flex-wrap align-items-start"><div><span class="eyebrow dark-eyebrow">DETALLE</span><h1>Solicitud de {{ solicitud.nombre_solicitante }}</h1></div><span class="status-pill {% if solicitud.estado == 'Aprobada' %}status-available{% elif solicitud.estado == 'Rechazada' %}status-adopted{% else %}status-process{% endif %}">{{ solicitud.estado }}</span></div>
     <p><strong>Contacto:</strong> {{ solicitud.contacto }}</p><p><strong>Fecha:</strong> {{ solicitud.get('fecha', '—') }}</p>
+    {% if pase %}<p class="d-flex align-items-center gap-2 flex-wrap"><strong>Pase digital:</strong> {{ pase.folio_publico }} <span class="estado-pill estado-{{ pase.estado|lower }}">{{ pase.estado }}</span> <a class="btn btn-sm btn-coral" href="{{ url_for('ver_pase', token=pase.token_qr) }}">Ver pase y QR</a></p>{% endif %}
     <h2 class="h5 mt-4">Mascotas seleccionadas</h2>
     <div class="row g-3">
       {% for mascota in solicitud.get('mascotas', []) %}

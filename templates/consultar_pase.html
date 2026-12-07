@@ -1,0 +1,16 @@
+{% extends 'base.html' %}
+{% block titulo %}Consultar pase | Huellitas{% endblock %}
+{% block contenido %}
+<section class="page-wrap container">
+  <div class="page-card narrow">
+    <div class="page-icon">🎟️</div>
+    <h1>Consultar <span>mi pase</span></h1>
+    <p class="page-lead">Escribe el folio que recibiste al enviar tu solicitud para volver a ver tu pase y su código QR.</p>
+    <form method="post" action="{{ url_for('consultar_pase') }}" class="text-start">
+      <label for="folio" class="form-label">Folio del pase</label>
+      <input class="form-control" id="folio" name="folio" placeholder="HUE-A7K3QZ" required maxlength="20" autocomplete="off" autocapitalize="characters" style="text-transform:uppercase">
+      <div class="actions"><button class="btn btn-coral" type="submit">Ver mi pase</button><a class="btn btn-outline-secondary" href="{{ url_for('inicio') }}">Volver al inicio</a></div>
+    </form>
+  </div>
+</section>
+{% endblock %}

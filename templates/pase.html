@@ -1,0 +1,112 @@
+{% extends 'base.html' %}
+{% block titulo %}Pase {{ pase.folio_publico }} | Huellitas{% endblock %}
+{% block contenido %}
+<section class="page-wrap container">
+  <article class="pase" id="pase" data-token="{{ pase.token_qr }}" data-vence="{{ vence_iso }}" aria-label="Pase digital {{ pase.folio_publico }}">
+    <header class="pase-head">
+      <div><b>🐾 huellitas</b><small>PASE DE ADOPCIÓN</small></div>
+      <span id="estadoPase" class="estado-pill estado-{{ pase.estado|lower }}" role="status" aria-live="polite">{{ pase.estado }}</span>
+    </header>
+    <div class="pase-cuerpo">
+      <div class="pase-folio-label">FOLIO</div>
+      <div class="pase-folio" id="folioPase">{{ pase.folio_publico }}</div>
+      <p class="pase-mensaje" id="mensajePase"></p>
+      <div class="pase-cuenta" id="cuentaPase"></div>
+      <dl class="pase-datos">
+        <div><dt>Solicitante</dt><dd>{{ nombre_corto }}</dd></div>
+        <div><dt>{% if pase.detalle.mascotas|length > 1 %}Mascotas{% else %}Mascota{% endif %}</dt><dd>{% for m in pase.detalle.mascotas %}{{ m.nombre }} <small class="text-muted">({{ m.categoria }})</small>{% if not loop.last %}<br>{% endif %}{% endfor %}</dd></div>
+        <div><dt>Creado</dt><dd>{{ pase.creado_en|fecha_local }}</dd></div>
+        <div><dt>Válido hasta</dt><dd>{{ pase.vence_en|fecha_local }}</dd></div>
+      </dl>
+    </div>
+    <div class="pase-corte" aria-hidden="true"></div>
+    <div class="pase-qr {% if pase.estado != 'ACTIVO' %}qr-inactivo{% endif %}" id="zonaQr">
+      <div class="qr-frame"><img src="data:image/png;base64,{{ qr }}" alt="Código QR del pase {{ pase.folio_publico }}"></div>
+      <p>Presenta este código al personal de Huellitas.<br>Solo se acepta una vez.</p>
+    </div>
+  </article>
+
+  <div class="pase-acciones">
+    <button type="button" class="btn btn-coral" id="btnCompartir">Compartir pase</button>
+    <button type="button" class="btn btn-outline-secondary" onclick="window.print()">Guardar / imprimir</button>
+    {% if es_admin and pase.estado == 'ACTIVO' %}<a class="btn btn-dark-green" href="{{ url_for('pantalla_validar') }}">Ir al validador</a>{% endif %}
+    <a class="btn btn-outline-secondary" href="{{ url_for('inicio') }}">Volver al inicio</a>
+  </div>
+  <p class="text-center small text-muted mt-3">Guarda tu folio <strong>{{ pase.folio_publico }}</strong>: con él puedes volver a consultar tu pase en <em>Consultar pase</em>.</p>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+  /* Misma limpieza de la lista que hacía la pantalla de solicitud: lo que ya se envió sale de "Mi lista". */
+  var ids = {{ session.get('carrito_confirmado_ids', [])|tojson }};
+  if (window.huellitasCart && ids.length) {
+    ids.forEach(function (id) { window.huellitasCart.remove(id); });
+    sessionStorage.setItem('huellitasSolicitudConfirmada', '1');
+  }
+
+  var pase = document.getElementById('pase');
+  var token = pase.dataset.token;
+  var vence = new Date(pase.dataset.vence).getTime();
+  var estado = {{ pase.estado|tojson }};
+  var utilizado = {{ (pase.utilizado_en|fecha_local if pase.utilizado_en else '')|tojson }};
+  var etiqueta = document.getElementById('estadoPase');
+  var mensaje = document.getElementById('mensajePase');
+  var cuenta = document.getElementById('cuentaPase');
+  var zonaQr = document.getElementById('zonaQr');
+
+  var TEXTOS = {
+    ACTIVO: 'Listo para usarse. Preséntalo con su código QR en Huellitas.',
+    UTILIZADO: 'Este pase ya fue validado{HORA}. No puede usarse otra vez.',
+    VENCIDO: 'Este pase venció y ya no puede usarse.',
+    CANCELADO: 'Este pase fue cancelado y ya no puede usarse.'
+  };
+
+  function pintar() {
+    etiqueta.textContent = estado;
+    etiqueta.className = 'estado-pill estado-' + estado.toLowerCase();
+    mensaje.textContent = (TEXTOS[estado] || '').replace('{HORA}', utilizado ? ' el ' + utilizado : '');
+    zonaQr.classList.toggle('qr-inactivo', estado !== 'ACTIVO');
+    pintarCuenta();
+  }
+
+  function pintarCuenta() {
+    if (estado !== 'ACTIVO') { cuenta.textContent = ''; return; }
+    var ms = vence - Date.now();
+    if (ms <= 0) { cuenta.textContent = 'El tiempo terminó.'; consultar(); return; }
+    var horas = Math.floor(ms / 3600000), min = Math.floor((ms % 3600000) / 60000);
+    cuenta.textContent = 'Tiempo restante: ' + (horas ? horas + ' h ' : '') + min + ' min';
+  }
+
+  /* El estado nunca queda fijo: se vuelve a consultar a MongoDB mientras la página está abierta. */
+  function consultar() {
+    fetch('/api/pase/' + encodeURIComponent(token), {cache: 'no-store', headers: {'Accept': 'application/json'}})
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (datos) {
+        if (!datos) return;
+        estado = datos.estado;
+        utilizado = datos.utilizado_local || '';
+        pintar();
+      })
+      .catch(function () { /* sin conexión: se conserva lo que ya se ve */ });
+  }
+
+  pintar();
+  setInterval(pintarCuenta, 30000);
+  setInterval(consultar, 8000);
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) consultar(); });
+
+  /* Innovación: compartir con el menú nativo del celular (o copiar el enlace si no existe). */
+  document.getElementById('btnCompartir').addEventListener('click', function () {
+    var datos = {title: 'Mi pase de Huellitas', text: 'Pase ' + {{ pase.folio_publico|tojson }}, url: {{ direccion|tojson }}};
+    if (navigator.share) { navigator.share(datos).catch(function () {}); return; }
+    var boton = this;
+    (navigator.clipboard ? navigator.clipboard.writeText(datos.url) : Promise.reject()).then(function () {
+      boton.textContent = '¡Enlace copiado!';
+      setTimeout(function () { boton.textContent = 'Compartir pase'; }, 2200);
+    }).catch(function () { window.prompt('Copia el enlace de tu pase:', datos.url); });
+  });
+})();
+</script>
+{% endblock %}
