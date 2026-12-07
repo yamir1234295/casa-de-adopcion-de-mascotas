@@ -1,0 +1,116 @@
+{% extends 'base.html' %}
+{% block titulo %}Tablero de pases | Huellitas{% endblock %}
+{% block contenido %}
+<section class="inner-hero"><div class="container"><span class="eyebrow dark-eyebrow">PANEL DE ADMINISTRACIÓN</span><h1>Tablero de <span>pases</span></h1><p>Los números vienen directamente de MongoDB y se actualizan solos.</p></div></section>
+<section class="container py-4 py-md-5">
+  <div class="tablero-barra">
+    <span class="tablero-estado" id="estadoTablero" role="status" aria-live="polite">Cargando…</span>
+    <button class="btn btn-outline-secondary btn-sm" type="button" id="btnActualizar">Actualizar datos</button>
+  </div>
+
+  <div class="tablero-cards">
+    <div class="tarjeta-dato tarjeta-total"><small>TOTAL DE PASES</small><strong id="dTotal">–</strong><span>Reservas confirmadas</span></div>
+    <div class="tarjeta-dato tarjeta-activo"><small>ACTIVOS</small><strong id="dActivas">–</strong><span>Faltan por atender</span></div>
+    <div class="tarjeta-dato tarjeta-usado"><small>UTILIZADOS</small><strong id="dUtilizadas">–</strong><span>Ya validados</span></div>
+    <div class="tarjeta-dato tarjeta-cerrado"><small>VENCIDOS O CANCELADOS</small><strong id="dCerradas">–</strong><span id="dCerradasDetalle">&nbsp;</span></div>
+  </div>
+
+  <div class="tablero-dos">
+    <div class="tablero-panel">
+      <h2>Pases por estado</h2>
+      <div id="grafica" role="img" aria-label="Gráfica de barras con la cantidad de pases por estado"></div>
+      <p class="small text-muted mt-3 mb-0"><strong>Especie más solicitada:</strong> <span id="dMas">–</span></p>
+    </div>
+    <div class="tablero-panel">
+      <h2>Últimas validaciones</h2>
+      <div class="tabla-scroll"><table class="tabla-sp"><thead><tr><th>FOLIO</th><th>HORA</th><th>VALIDÓ</th></tr></thead><tbody id="tablaValidaciones"></tbody></table></div>
+      <p class="vacio-sp d-none" id="vacioValidaciones">Todavía no se valida ningún pase.</p>
+    </div>
+  </div>
+
+  <div class="tablero-panel">
+    <h2>Movimientos recientes</h2>
+    <div class="tabla-scroll"><table class="tabla-sp tabla-recientes"><thead><tr><th>FOLIO</th><th>ESTADO</th><th>SOLICITANTE</th><th>MASCOTAS</th><th>CREADO</th></tr></thead><tbody id="tablaRecientes"></tbody></table></div>
+    <p class="vacio-sp d-none" id="vacioRecientes">Aún no hay pases. Envía una solicitud para generar el primero.</p>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var ESTADOS = [['ACTIVO', 'activas'], ['UTILIZADO', 'utilizadas'], ['VENCIDO', 'vencidas'], ['CANCELADO', 'canceladas']];
+
+  function celda(fila, texto, clase) {
+    var td = document.createElement('td');
+    if (clase) { var s = document.createElement('span'); s.className = clase; s.textContent = texto; td.appendChild(s); }
+    else td.textContent = texto;
+    fila.appendChild(td);
+  }
+
+  function llenar(idTabla, idVacio, filas, columnas) {
+    var cuerpo = $(idTabla);
+    cuerpo.replaceChildren();
+    $(idVacio).classList.toggle('d-none', filas.length > 0);
+    filas.forEach(function (f) {
+      var tr = document.createElement('tr');
+      columnas(f).forEach(function (c) { celda(tr, c[0], c[1]); });
+      cuerpo.appendChild(tr);
+    });
+  }
+
+  function dibujar(d) {
+    $('dTotal').textContent = d.total;
+    $('dActivas').textContent = d.activas;
+    $('dUtilizadas').textContent = d.utilizadas;
+    $('dCerradas').textContent = d.vencidas + d.canceladas;
+    $('dCerradasDetalle').textContent = d.vencidas + ' vencidos · ' + d.canceladas + ' cancelados';
+    $('dMas').textContent = d.mas_solicitado ? d.mas_solicitado.nombre + ' (' + d.mas_solicitado.total + ')' : 'Sin datos todavía';
+
+    var maximo = Math.max(1, d.activas, d.utilizadas, d.vencidas, d.canceladas);
+    var grafica = $('grafica');
+    grafica.replaceChildren();
+    ESTADOS.forEach(function (par) {
+      var valor = d[par[1]];
+      var fila = document.createElement('div'); fila.className = 'barra-fila';
+      var nombre = document.createElement('span'); nombre.textContent = par[0];
+      var pista = document.createElement('div'); pista.className = 'barra-pista';
+      var barra = document.createElement('div'); barra.className = 'barra-valor barra-' + par[0].toLowerCase();
+      barra.style.width = (valor / maximo * 100) + '%';
+      pista.appendChild(barra);
+      var num = document.createElement('span'); num.className = 'barra-num'; num.textContent = valor;
+      fila.appendChild(nombre); fila.appendChild(pista); fila.appendChild(num);
+      grafica.appendChild(fila);
+    });
+
+    llenar('tablaValidaciones', 'vacioValidaciones', d.ultimas_validaciones, function (f) {
+      return [[f.folio], [f.utilizado || '—'], [f.validado_por || '—']];
+    });
+    llenar('tablaRecientes', 'vacioRecientes', d.recientes, function (f) {
+      return [[f.folio], [f.estado, 'estado-pill estado-' + f.estado.toLowerCase()], [f.solicitante], [f.mascotas], [f.creado]];
+    });
+    $('estadoTablero').textContent = 'Última actualización: ' + d.actualizado + ' · se actualiza cada 10 s';
+  }
+
+  function cargar() {
+    fetch('/api/estadisticas', {cache: 'no-store', credentials: 'same-origin', headers: {'Accept': 'application/json'}})
+      .then(function (r) {
+        if (r.status === 403) throw new Error('Inicia sesión como administrador para ver el tablero.');
+        if (!r.ok) throw new Error('No fue posible consultar la base de datos.');
+        return r.json();
+      })
+      .then(dibujar)
+      .catch(function (e) {
+        $('estadoTablero').textContent = (navigator.onLine === false ? 'Sin conexión. Conéctate para continuar.' : e.message || 'No se pudo actualizar.');
+      });
+  }
+
+  $('btnActualizar').addEventListener('click', cargar);
+  window.addEventListener('online', cargar);
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) cargar(); });
+  cargar();
+  setInterval(function () { if (!document.hidden) cargar(); }, 10000);   /* innovación: el tablero se refresca solo */
+})();
+</script>
+{% endblock %}

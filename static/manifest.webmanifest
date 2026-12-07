@@ -1,0 +1,20 @@
+{
+  "name": "Huellitas · Casa de adopción de mascotas",
+  "short_name": "Huellitas",
+  "description": "Aparta una mascota, recibe tu pase digital con código QR y preséntalo para adoptar.",
+  "lang": "es-MX",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#fffefa",
+  "theme_color": "#176b57",
+  "icons": [
+    {"src": "/static/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+    {"src": "/static/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+    {"src": "/static/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
+  ],
+  "shortcuts": [
+    {"name": "Consultar mi pase", "short_name": "Mi pase", "url": "/consultar-pase"}
+  ]
+}
